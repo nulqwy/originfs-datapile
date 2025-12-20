@@ -1,6 +1,6 @@
 [package]
 name = "originfs_datapile"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 description = "An OriginFS server implementation"
 readme = "readme.md"
