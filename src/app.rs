@@ -24,7 +24,7 @@ pub struct AppState {
     db_conn: Arc<Mutex<SqliteConnection>>,
 }
 
-pub fn app(db_conn: SqliteConnection) -> IntoMakeService<Router<()>> {
+pub fn create_app(db_conn: SqliteConnection) -> IntoMakeService<Router<()>> {
     let app_state = AppState {
         db_conn: Arc::new(Mutex::new(db_conn)),
     };

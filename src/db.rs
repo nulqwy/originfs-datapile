@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use diesel::{Connection, SqliteConnection, connection::SimpleConnection};
 
 pub mod funcs;
@@ -10,9 +12,14 @@ pub mod types;
 pub use diesel::result::Error as DbError;
 pub type DbRes<T> = Result<T, DbError>;
 
-pub fn establish_connection(database_path: &str) -> SqliteConnection {
-    let mut conn = SqliteConnection::establish(database_path)
-        .unwrap_or_else(|err| panic!("failed to establish connection to a database: {err}"));
+pub fn establish_connection(database_path: &Path) -> SqliteConnection {
+    let mut conn = SqliteConnection::establish(
+        database_path
+            .as_os_str()
+            .to_str()
+            .expect("should be unicode"),
+    )
+    .unwrap_or_else(|err| panic!("failed to establish connection to a database: {err}"));
 
     conn.batch_execute(
         r#"
