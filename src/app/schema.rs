@@ -2,7 +2,10 @@ use either::Either;
 use serde::{Deserialize, Serialize, ser::SerializeSeq};
 use serde_tuple::Deserialize_tuple;
 
-use crate::fs::{File, FileName, Folder, FolderName, FsBundle, ItemAddResult, Meta, Path};
+use crate::fs::{
+    File, FileEditField, FileName, Folder, FolderEditField, FolderName, FsBundle, ItemAddResult,
+    Meta, MetaEditField, Path,
+};
 
 // WARN when changing, make sure to update FsItem::FIELD_COUNT and impl Serialize of FsState accordingly!!!!!! also update if necessary update_fs handler in src/app/update.rs
 #[derive(Debug, Clone, Deserialize_tuple)]
@@ -216,6 +219,101 @@ pub(super) enum FsUpdateRequest {
     Delete { uuid: uuid::Uuid },
 }
 
+impl TryFrom<(usize, NewReplacedData)> for FileEditField {
+    type Error = ();
+
+    fn try_from((i, value): (usize, NewReplacedData)) -> Result<Self, Self::Error> {
+        match i {
+            1 => {
+                if let NewReplacedData::Str(value) = value {
+                    Ok(FileEditField::Type(value))
+                } else {
+                    Err(())
+                }
+            }
+            2 => {
+                if let NewReplacedData::Str(value) = value {
+                    Ok(FileEditField::Name(value))
+                } else {
+                    Err(())
+                }
+            }
+            4 => {
+                if let NewReplacedData::Str(value) = value {
+                    Ok(FileEditField::Data(value))
+                } else {
+                    Err(())
+                }
+            }
+            i @ (3 | 6 | 7 | 11 | 13) => Ok(FileEditField::Meta(<_>::try_from((i, value))?)),
+            _ => Err(()),
+        }
+    }
+}
+
+impl TryFrom<(usize, NewReplacedData)> for FolderEditField {
+    type Error = ();
+
+    fn try_from((i, value): (usize, NewReplacedData)) -> Result<Self, Self::Error> {
+        match i {
+            2 => {
+                if let NewReplacedData::Str(value) = value {
+                    Ok(FolderEditField::Name(value))
+                } else {
+                    Err(())
+                }
+            }
+            i @ (3 | 6 | 7 | 11 | 13) => Ok(FolderEditField::Meta(<_>::try_from((i, value))?)),
+            _ => Err(()),
+        }
+    }
+}
+
+impl TryFrom<(usize, NewReplacedData)> for MetaEditField {
+    type Error = ();
+
+    fn try_from((i, value): (usize, NewReplacedData)) -> Result<Self, Self::Error> {
+        match i {
+            3 => {
+                if let NewReplacedData::Str(value) = value {
+                    Ok(Self::Path(value.parse().map_err(|_| ())?))
+                } else {
+                    Err(())?
+                }
+            }
+            6 => {
+                if let NewReplacedData::Int(value) = value {
+                    Ok(Self::DesktopPosX(value))
+                } else {
+                    Err(())?
+                }
+            }
+            7 => {
+                if let NewReplacedData::Int(value) = value {
+                    Ok(Self::DesktopPosY(value))
+                } else {
+                    Err(())?
+                }
+            }
+            11 => {
+                if let NewReplacedData::Str(value) = value {
+                    Ok(Self::Icon(value))
+                } else {
+                    Err(())?
+                }
+            }
+            13 => {
+                if let NewReplacedData::Str(value) = value {
+                    Ok(Self::Permissions(value))
+                } else {
+                    Err(())?
+                }
+            }
+            _ => Err(())?,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub(super) enum NewReplacedData {
@@ -227,7 +325,7 @@ pub(super) enum NewReplacedData {
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct FsUpdateResponse {
-    pub details: Vec<FsUpdateDetail>,
+    pub details: Vec<FsUpdateDetails>,
     pub message: String,
     pub operations_completed: usize,
     pub operations_failed: usize,
@@ -245,41 +343,35 @@ pub(super) enum FsUpdateStatus {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "operation")]
-pub(super) enum FsUpdateDetail {
-    #[serde(rename = "add")]
-    Add {
-        uuid: uuid::Uuid,
-        #[serde(with = "either::serde_untagged")]
-        actual_name: Either<FileName, FolderName>,
-        actual_path: Path,
-        status: FsOperationStatus,
-    },
-    #[serde(rename = "update")]
-    Replace {
-        uuid: uuid::Uuid,
-        chunk_index: usize,
-        status: FsOperationStatus,
-    },
-    #[serde(rename = "delete")]
-    Delete {
-        uuid: uuid::Uuid,
-        status: FsOperationStatus,
-    },
+#[serde(rename_all = "lowercase")]
+pub(super) enum FsUpdateDetails {
+    Add(FsAddDetails),
+    Replace(FsReplaceDetails),
+    Delete(FsDeleteDetails),
 }
 
-impl FsUpdateDetail {
+impl FsUpdateDetails {
     pub(super) fn status(&self) -> FsOperationStatus {
         match self {
-            Self::Add { status, .. } => *status,
-            Self::Replace { status, .. } => *status,
-            Self::Delete { status, .. } => *status,
+            Self::Add(FsAddDetails { status, .. }) => *status,
+            Self::Replace(FsReplaceDetails { status, .. }) => *status,
+            Self::Delete(FsDeleteDetails { status, .. }) => *status,
         }
     }
 }
 
-impl From<ItemAddResult> for FsUpdateDetail {
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct FsAddDetails {
+    pub uuid: uuid::Uuid,
+    #[serde(with = "either::serde_untagged")]
+    pub actual_name: Either<FileName, FolderName>,
+    pub actual_path: Path,
+    pub status: FsOperationStatus,
+}
+
+impl From<ItemAddResult> for FsAddDetails {
     fn from(res: ItemAddResult) -> Self {
-        Self::Add {
+        Self {
             uuid: res.id,
             actual_name: res.unique_name,
             actual_path: res.resolved_path,
@@ -288,8 +380,21 @@ impl From<ItemAddResult> for FsUpdateDetail {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct FsReplaceDetails {
+    pub uuid: uuid::Uuid,
+    pub chunk_index: usize,
+    pub status: FsOperationStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct FsDeleteDetails {
+    pub uuid: uuid::Uuid,
+    pub status: FsOperationStatus,
+}
+
 #[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "lowercase")]
 pub(super) enum FsOperationStatus {
     Success,
     Failed,

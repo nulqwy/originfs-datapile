@@ -9,7 +9,7 @@ pub const FOLDER_EXTENTION: &str = "folder";
 pub const PARENT_FOLDER: &str = "..";
 pub const CURRENT_FOLDER: &str = ".";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Path {
     comps: Vec<PathComponent>,
     file: Option<FileName>,
@@ -121,6 +121,12 @@ impl FromStr for Path {
     }
 }
 
+impl fmt::Debug for Path {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{self}\"")
+    }
+}
+
 impl fmt::Display for Path {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, comp) in self.comps.iter().enumerate() {
@@ -201,7 +207,7 @@ impl fmt::Display for PathParseError {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FileName {
     name: String,
     extention: String,
@@ -278,6 +284,12 @@ impl FromStr for FileName {
     }
 }
 
+impl fmt::Debug for FileName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{self}\"")
+    }
+}
+
 impl fmt::Display for FileName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -323,7 +335,7 @@ impl fmt::Display for NameParseError {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FolderName {
     name: String,
 }
@@ -377,6 +389,12 @@ impl FromStr for FolderName {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::new(s.to_owned())
+    }
+}
+
+impl fmt::Debug for FolderName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{self}\"")
     }
 }
 

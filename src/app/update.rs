@@ -2,11 +2,17 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use diesel::SqliteConnection;
 use either::Either;
+use tracing::info;
+use uuid::Uuid;
 
 use crate::{
-    app::schema::{FsOperationStatus, FsUpdateDetail, FsUpdateStatus, NewReplacedData},
-    fs::{File, FileEditField, FileName, Folder, FolderEditField, FolderName, MetaEditField},
+    app::schema::{
+        FsAddDetails, FsDeleteDetails, FsItem, FsOperationStatus, FsReplaceDetails,
+        FsUpdateDetails, FsUpdateStatus, NewReplacedData,
+    },
+    fs::{File, FileEditField, FileName, Folder, FolderEditField},
     json::{AppError, AppJson, AppResult},
 };
 
@@ -17,12 +23,21 @@ use super::{
 
 const UPDATE_MESSAGE: &str = "File system updated successfully";
 
+#[tracing::instrument(
+    skip(app, updates),
+    fields(
+        updates = updates.len()
+    )
+)]
 pub(super) async fn update_fs(
     State(app): State<AppState>,
     Path(username): Path<String>,
     AppJson(updates): AppJson<Vec<FsUpdateRequest>>,
 ) -> AppResult<FsUpdateResponse, UpdateError> {
+    info!("executing update operations");
+
     if updates.is_empty() {
+        info!("no commands");
         return Err(UpdateError::NoRequests).into();
     }
 
@@ -30,197 +45,29 @@ pub(super) async fn update_fs(
 
     let (details, operations_failed) = updates
         .into_iter()
-        .map(|update| match update {
+        .enumerate()
+        .map(|(i, update)| match update {
             FsUpdateRequest::Add {
                 _uuid: _,
                 dta: item,
-            } => match File::try_from(*item) {
-                Ok(file) => {
-                    crate::fs::add_item(&mut db_conn, &username, Either::Left(file.clone()))
-                        .unwrap_or_else(|err| panic!("a db error occured: {err}"))
-                        .map_err(|_| file.into())
-                }
-                Err((item, _)) => Folder::try_from(item)
-                    .map(|folder| {
-                        crate::fs::add_item(&mut db_conn, &username, Either::Right(folder.clone()))
-                            .unwrap_or_else(|err| panic!("a db error occured: {err}"))
-                            .map_err(|_| folder.into())
-                    })
-                    .map_err(|(item, _)| item)
-                    .flatten(),
+            } => {
+                info!(order = ?i, "adding an item");
+
+                FsUpdateDetails::Add(add_item(&mut db_conn, &username, *item))
             }
-            .map_or_else(
-                |item| FsUpdateDetail::Add {
-                    uuid: item.uuid,
-                    // FIXME come up with a better idea about this whole thing
-                    actual_name: if item.type_ == ".folder" {
-                        Either::Right(
-                            FolderName::new(item.name).unwrap_or_else(|_| {
-                                FolderName::new("malformed".to_owned()).unwrap()
-                            }),
-                        )
-                    } else {
-                        Either::Left(FileName::new(item.name, item.type_).unwrap_or_else(|_| {
-                            FileName::new("malformed".to_owned(), "err".to_owned()).unwrap()
-                        }))
-                    },
-                    actual_path: item.location,
-                    status: FsOperationStatus::Failed,
-                },
-                <_>::from,
-            ),
             FsUpdateRequest::Replace {
                 uuid: id,
                 idx: field_i,
                 dta: value,
             } => {
-                // WARN remember to keep up-to-date w/ schema!!
-                fn get_meta_edit_field(
-                    field_i: usize,
-                    value: NewReplacedData,
-                ) -> Result<MetaEditField, ()> {
-                    // TODO rework once if_let_guard gets stabilised
+                info!(order = ?i, "updating an item");
 
-                    Ok(match field_i {
-                        3 => {
-                            if let NewReplacedData::Str(value) = value {
-                                MetaEditField::Path(value.parse().map_err(|_| ())?)
-                            } else {
-                                Err(())?
-                            }
-                        }
-                        6 => {
-                            if let NewReplacedData::Int(value) = value {
-                                MetaEditField::DesktopPosX(value)
-                            } else {
-                                Err(())?
-                            }
-                        }
-                        7 => {
-                            if let NewReplacedData::Int(value) = value {
-                                MetaEditField::DesktopPosY(value)
-                            } else {
-                                Err(())?
-                            }
-                        }
-                        11 => {
-                            if let NewReplacedData::Str(value) = value {
-                                MetaEditField::Icon(value)
-                            } else {
-                                Err(())?
-                            }
-                        }
-                        13 => {
-                            if let NewReplacedData::Str(value) = value {
-                                MetaEditField::Permissions(value)
-                            } else {
-                                Err(())?
-                            }
-                        }
-                        _ => Err(())?,
-                    })
-                }
-
-                let item_kind = crate::fs::get_item_kind(&mut db_conn, &username, id)
-                    .unwrap_or_else(|err| panic!("a db error occured: {err}"));
-                match item_kind {
-                    Some(crate::fs::ItemKind::File) => {
-                        let edit = match field_i {
-                            1 => {
-                                if let NewReplacedData::Str(value) = value {
-                                    Ok(FileEditField::Type(value))
-                                } else {
-                                    Err(())
-                                }
-                            }
-                            2 => {
-                                if let NewReplacedData::Str(value) = value {
-                                    Ok(FileEditField::Name(value))
-                                } else {
-                                    Err(())
-                                }
-                            }
-                            4 => {
-                                if let NewReplacedData::Str(value) = value {
-                                    Ok(FileEditField::Data(value))
-                                } else {
-                                    Err(())
-                                }
-                            }
-                            3 | 6 | 7 | 11 | 13 => {
-                                get_meta_edit_field(field_i, value).map(FileEditField::Meta)
-                            }
-                            _ => Err(()),
-                        };
-
-                        match edit {
-                            Err(_) => FsUpdateDetail::Replace {
-                                uuid: id,
-                                chunk_index: field_i,
-                                status: FsOperationStatus::Failed,
-                            },
-                            Ok(edit) => {
-                                let res = crate::fs::edit_file(&mut db_conn, &username, id, edit);
-
-                                FsUpdateDetail::Replace {
-                                    uuid: id,
-                                    chunk_index: field_i,
-                                    status: res.map_or(FsOperationStatus::Failed, |_| {
-                                        FsOperationStatus::Success
-                                    }),
-                                }
-                            }
-                        }
-                    }
-                    Some(crate::fs::ItemKind::Folder) => {
-                        let edit = match field_i {
-                            2 => {
-                                if let NewReplacedData::Str(value) = value {
-                                    Ok(FolderEditField::Name(value))
-                                } else {
-                                    Err(())
-                                }
-                            }
-
-                            3 | 6 | 7 | 11 | 13 => {
-                                get_meta_edit_field(field_i, value).map(FolderEditField::Meta)
-                            }
-                            _ => Err(()),
-                        };
-
-                        match edit {
-                            Err(_) => FsUpdateDetail::Replace {
-                                uuid: id,
-                                chunk_index: field_i,
-                                status: FsOperationStatus::Failed,
-                            },
-                            Ok(edit) => {
-                                let res = crate::fs::edit_folder(&mut db_conn, &username, id, edit);
-
-                                FsUpdateDetail::Replace {
-                                    uuid: id,
-                                    chunk_index: field_i,
-                                    status: res.map_or(FsOperationStatus::Failed, |_| {
-                                        FsOperationStatus::Success
-                                    }),
-                                }
-                            }
-                        }
-                    }
-                    None => FsUpdateDetail::Replace {
-                        uuid: id,
-                        chunk_index: field_i,
-                        status: FsOperationStatus::Failed,
-                    },
-                }
+                FsUpdateDetails::Replace(update_item(&mut db_conn, &username, id, field_i, value))
             }
             FsUpdateRequest::Delete { uuid: id } => {
-                let res = crate::fs::delete_item(&mut db_conn, &username, id);
+                info!(order = ?i, "deleteing an item");
 
-                FsUpdateDetail::Delete {
-                    uuid: id,
-                    status: res.map_or(FsOperationStatus::Failed, |_| FsOperationStatus::Success),
-                }
+                FsUpdateDetails::Delete(delete_item(&mut db_conn, &username, id))
             }
         })
         .fold((Vec::new(), 0), |(mut ops, mut failed), detail| {
@@ -230,6 +77,8 @@ pub(super) async fn update_fs(
             ops.push(detail);
             (ops, failed)
         });
+
+    info!("finished");
 
     Ok(FsUpdateResponse {
         operations_completed: details.len(),
@@ -261,5 +110,92 @@ impl From<UpdateError> for AppError {
                 message: None,
             },
         }
+    }
+}
+
+fn add_item(conn: &mut SqliteConnection, username: &str, item: FsItem) -> FsAddDetails {
+    if item.type_ == FsItem::FOLDER_TYPE {
+        match Folder::try_from(item) {
+            Ok(folder) => crate::fs::add_item(conn, username, Either::Right(folder))
+                .unwrap_or_else(|err| panic!("a db error occured: {err}"))
+                .map_err(|_| ()),
+            Err(_) => Err(()),
+        }
+    } else {
+        match File::try_from(item) {
+            Ok(file) => crate::fs::add_item(conn, username, Either::Left(file))
+                .unwrap_or_else(|err| panic!("a db error occured: {err}"))
+                .map_err(|_| ()),
+            Err(_) => Err(()),
+        }
+    }
+    .map_or_else(
+        |()| FsAddDetails {
+            uuid: Uuid::default(),
+            actual_name: Either::Left(FileName::new("error".to_owned(), "err".to_owned()).unwrap()),
+            actual_path: crate::fs::Path::default(),
+            status: FsOperationStatus::Failed,
+        },
+        <_>::from,
+    )
+}
+
+fn update_item(
+    conn: &mut SqliteConnection,
+    username: &str,
+    id: Uuid,
+    field_i: usize,
+    value: NewReplacedData,
+) -> FsReplaceDetails {
+    let item_kind = crate::fs::get_item_kind(conn, username, id)
+        .unwrap_or_else(|err| panic!("a db error occured: {err}"));
+
+    match item_kind {
+        Some(crate::fs::ItemKind::File) => match FileEditField::try_from((field_i, value)) {
+            Ok(edit) => {
+                let res = crate::fs::edit_file(conn, username, id, edit);
+
+                FsReplaceDetails {
+                    uuid: id,
+                    chunk_index: field_i,
+                    status: res.map_or(FsOperationStatus::Failed, |_| FsOperationStatus::Success),
+                }
+            }
+            Err(()) => FsReplaceDetails {
+                uuid: id,
+                chunk_index: field_i,
+                status: FsOperationStatus::Failed,
+            },
+        },
+        Some(crate::fs::ItemKind::Folder) => match FolderEditField::try_from((field_i, value)) {
+            Ok(edit) => {
+                let res = crate::fs::edit_folder(conn, username, id, edit);
+
+                FsReplaceDetails {
+                    uuid: id,
+                    chunk_index: field_i,
+                    status: res.map_or(FsOperationStatus::Failed, |_| FsOperationStatus::Success),
+                }
+            }
+            Err(()) => FsReplaceDetails {
+                uuid: id,
+                chunk_index: field_i,
+                status: FsOperationStatus::Failed,
+            },
+        },
+        None => FsReplaceDetails {
+            uuid: id,
+            chunk_index: field_i,
+            status: FsOperationStatus::Failed,
+        },
+    }
+}
+
+fn delete_item(conn: &mut SqliteConnection, username: &str, id: Uuid) -> FsDeleteDetails {
+    let res = crate::fs::delete_item(conn, username, id);
+
+    FsDeleteDetails {
+        uuid: id,
+        status: res.map_or(FsOperationStatus::Failed, |_| FsOperationStatus::Success),
     }
 }

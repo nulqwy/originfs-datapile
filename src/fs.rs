@@ -1,7 +1,7 @@
 use diesel::SqliteConnection;
 use diesel::prelude::*;
 use either::Either;
-use tracing::debug;
+use tracing::{debug, info, trace, warn};
 
 use crate::db::schema::{files, folders, metas};
 use crate::db::types::SqlPath;
@@ -14,8 +14,13 @@ pub use path::{FileName, FolderName, Path, PathComponent};
 
 pub mod path;
 
+#[tracing::instrument(skip(conn))]
 pub fn get_fs_root(conn: &mut SqliteConnection, username: &str) -> DbRes<FsBundle> {
+    info!("getting fs root");
+
     if !users::ensure_user(conn, username)? {
+        info!("user didn't exist, shortcutting");
+
         return Ok(FsBundle {
             folders: vec![],
             files: vec![],
@@ -23,16 +28,21 @@ pub fn get_fs_root(conn: &mut SqliteConnection, username: &str) -> DbRes<FsBundl
     }
 
     conn.transaction::<_, DbError, _>(|conn| {
+        debug!("getting folders");
         let folders_ = folders::table
             .inner_join(metas::table)
             .filter(folders::owner.eq(username))
             .select((dbm::Folder::as_select(), dbm::Meta::as_select()))
             .load::<(dbm::Folder, dbm::Meta)>(conn)?;
+
+        debug!("getting files");
         let files_ = files::table
             .inner_join(metas::table)
             .filter(files::owner.eq(username))
             .select((dbm::File::as_select(), dbm::Meta::as_select()))
             .load::<(dbm::File, dbm::Meta)>(conn)?;
+
+        info!(n = folders_.len() + files_.len(), "got all items");
 
         Ok(FsBundle {
             folders: folders_.into_iter().map(<_>::from).collect(),
@@ -41,12 +51,17 @@ pub fn get_fs_root(conn: &mut SqliteConnection, username: &str) -> DbRes<FsBundl
     })
 }
 
+#[tracing::instrument(level = "debug", skip(conn), ret)]
 pub fn get_item_kind(
     conn: &mut SqliteConnection,
     username: &str,
     id: uuid::Uuid,
 ) -> DbRes<Option<ItemKind>> {
+    debug!("getting item kind");
+
     if !users::ensure_user(conn, username)? {
+        info!("user didn't exist, shortcutting");
+
         return Ok(None);
     }
 
@@ -73,10 +88,13 @@ pub fn get_item_kind(
     })
 }
 
+#[tracing::instrument(level = "debug", skip(conn), ret)]
 fn get_item_parent_id(
     conn: &mut SqliteConnection,
     (id, kind): (uuid::Uuid, ItemKind),
 ) -> DbRes<Option<uuid::Uuid>> {
+    debug!("getting item's parent");
+
     match kind {
         ItemKind::Folder => files::table
             .filter(files::id.eq(SqlUuid(id)))
@@ -91,17 +109,115 @@ fn get_item_parent_id(
     }
 }
 
-pub fn find_file_id(
+/// None - not found / path not normal
+/// Some(None) - it's root
+/// Some(Some(...)) - the found item
+///
+/// to be called only on normal paths
+#[tracing::instrument(skip(conn), ret)]
+pub fn find_item_id_by_path(
+    conn: &mut SqliteConnection,
+    username: &str,
+    path: &Path,
+) -> DbRes<Option<Option<(uuid::Uuid, ItemKind)>>> {
+    info!("searching for an item");
+
+    debug_assert!(path.is_normal());
+
+    if path.is_empty() {
+        trace!("path is empty, returning root");
+
+        return Ok(Some(None));
+    }
+
+    if !users::ensure_user(conn, username)? {
+        info!("user didn't exist, shortcutting");
+
+        return Ok(None);
+    }
+
+    conn.transaction::<_, DbError, _>(|conn| {
+        let parent_id = {
+            let mut parent_id = None;
+
+            for comp in path.comps_except_last() {
+                match comp {
+                    PathComponent::Child(folder) => {
+                        debug!(?folder, "started search for next parent");
+
+                        let Some(folder_id) = find_folder_id(conn, username, parent_id, folder)?
+                        else {
+                            debug!("not found");
+                            return Ok(None);
+                        };
+
+                        debug!(?folder_id, "found next parent");
+
+                        parent_id = Some(folder_id);
+                    }
+                    _ => unreachable!("path should be normal"),
+                }
+            }
+
+            parent_id
+        };
+
+        debug!(?parent_id, "searching for end item");
+        Ok(match path.last().expect("empty path is handled above") {
+            Either::Left(file) => {
+                let Some(res) =
+                    find_file_id(conn, username, parent_id, file)?.map(|f| (f, ItemKind::File))
+                else {
+                    debug!("not found");
+                    return Ok(None);
+                };
+
+                debug!(?res, "found");
+
+                Some(Some(res))
+            }
+            Either::Right(PathComponent::Child(folder)) => {
+                let Some(res) = find_folder_id(conn, username, parent_id, folder)?
+                    .map(|f| (f, ItemKind::Folder))
+                else {
+                    debug!("not found");
+                    return Ok(None);
+                };
+
+                debug!(?res, "found");
+
+                Some(Some(res))
+            }
+            Either::Right(_) => unreachable!("path should be normal"),
+        })
+    })
+}
+
+#[tracing::instrument(level = "debug", skip(conn, username))]
+fn find_item_id(
+    conn: &mut SqliteConnection,
+    username: &str,
+    parent: Option<uuid::Uuid>,
+    name: Either<&FileName, &FolderName>,
+) -> DbRes<Option<uuid::Uuid>> {
+    debug!("searching for an item");
+
+    match name {
+        Either::Left(file) => find_file_id(conn, username, parent, file),
+        Either::Right(folder) => find_folder_id(conn, username, parent, folder),
+    }
+}
+
+#[tracing::instrument(level = "debug", skip(conn, username))]
+fn find_file_id(
     conn: &mut SqliteConnection,
     username: &str,
     parent: Option<uuid::Uuid>,
     name: &FileName,
 ) -> DbRes<Option<uuid::Uuid>> {
-    debug_assert!(name.is_normal());
+    debug!("searching for a file");
 
-    if !users::ensure_user(conn, username)? {
-        return Ok(None);
-    }
+    debug_assert!(name.is_normal());
 
     let file_id = {
         let q = files::table
@@ -124,17 +240,16 @@ pub fn find_file_id(
     Ok(file_id.map(|id| id.into()))
 }
 
-pub fn find_folder_id(
+#[tracing::instrument(level = "debug", skip(conn, username))]
+fn find_folder_id(
     conn: &mut SqliteConnection,
     username: &str,
     parent: Option<uuid::Uuid>,
     name: &FolderName,
 ) -> DbRes<Option<uuid::Uuid>> {
-    debug_assert!(name.is_normal());
+    debug!("searching for a folder");
 
-    if !users::ensure_user(conn, username)? {
-        return Ok(None);
-    }
+    debug_assert!(name.is_normal());
 
     let folder_id = {
         let q = folders::table
@@ -156,118 +271,17 @@ pub fn find_folder_id(
     Ok(folder_id.map(|id| id.into()))
 }
 
-pub fn find_item_id(
-    conn: &mut SqliteConnection,
-    username: &str,
-    parent: Option<uuid::Uuid>,
-    name: Either<&FileName, &FolderName>,
-) -> DbRes<Option<uuid::Uuid>> {
-    match name {
-        Either::Left(file) => find_file_id(conn, username, parent, file),
-        Either::Right(folder) => find_folder_id(conn, username, parent, folder),
-    }
-}
-
-/// None - not found / path not normal
-/// Some(None) - it's root
-/// Some(Some(...)) - the found item
-///
-/// to be called only on normal paths
-#[tracing::instrument(
-    level = "debug",
-    skip(conn, path),
-    fields(
-        path = %path
-    )
-)]
-pub fn find_item_id_by_path(
-    conn: &mut SqliteConnection,
-    username: &str,
-    path: &Path,
-) -> DbRes<Option<Option<(uuid::Uuid, ItemKind)>>> {
-    debug_assert!(path.is_normal());
-
-    if path.is_empty() {
-        debug!("path is empty, returning root");
-        return Ok(Some(None));
-    }
-
-    debug!("testing if user exists");
-    if !users::ensure_user(conn, username)? {
-        debug!("user doesn't exist, returning not found");
-        return Ok(None);
-    }
-
-    conn.transaction::<_, DbError, _>(|conn| {
-        let parent_id = {
-            let mut parent_id = None;
-
-            debug!("starting search loop");
-            for comp in path.comps_except_last() {
-                debug!(?comp, "started search for next");
-                match comp {
-                    PathComponent::Child(folder) => {
-                        debug!("finding next parent");
-                        let Some(folder_id) = find_folder_id(conn, username, parent_id, folder)?
-                        else {
-                            debug!("NOT FOUND");
-                            return Ok(None);
-                        };
-
-                        debug!(%folder_id, "found next parent");
-
-                        parent_id = Some(folder_id);
-                    }
-                    _ => unreachable!("path should be normal"),
-                }
-            }
-
-            debug!(?parent_id, "search has ended");
-
-            parent_id
-        };
-
-        debug!(?parent_id, "searching last item with found parent");
-        Ok(match path.last().expect("empty path is handled above") {
-            Either::Left(file) => {
-                debug!(?file, "searching for file");
-
-                let Some(res) =
-                    find_file_id(conn, username, parent_id, file)?.map(|f| (f, ItemKind::File))
-                else {
-                    debug!("NOT FOUND");
-                    return Ok(None);
-                };
-
-                debug!(?res, "searched");
-
-                Some(Some(res))
-            }
-            Either::Right(PathComponent::Child(folder)) => {
-                debug!(?folder, "searching for folder");
-
-                let Some(res) = find_folder_id(conn, username, parent_id, folder)?
-                    .map(|f| (f, ItemKind::Folder))
-                else {
-                    debug!("NOT FOUND");
-                    return Ok(None);
-                };
-
-                debug!(?res, "searched");
-
-                Some(Some(res))
-            }
-            Either::Right(_) => unreachable!("path should be normal"),
-        })
-    })
-}
-
+#[tracing::instrument(skip(conn, item), fields(item_is_file = ?item.is_left()))]
 pub fn add_item(
     conn: &mut SqliteConnection,
     username: &str,
     item: Either<File, Folder>,
 ) -> DbRes<Result<ItemAddResult, ItemAddError>> {
+    info!("adding an item");
+
     if !users::ensure_user(conn, username)? {
+        info!("user didn't exist, shortcutting");
+
         return Ok(Err(ItemAddError::ParentNotFound));
     }
 
@@ -276,17 +290,25 @@ pub fn add_item(
         .either(|file| &file.meta, |folder| &folder.meta)
         .clone();
 
+    debug!("normalising path");
+
     let Some(path) = item_meta.path.clone().normalise() else {
         return Ok(Err(ItemAddError::PathBreaksOut));
     };
 
+    debug!(?path, "normalised");
+
     conn.transaction::<_, DbError, _>(|conn| {
+        debug!("searching for a parent");
+
         let Some(parent) = find_item_id_by_path(conn, username, &path)? else {
             return Ok(Err(ItemAddError::ParentNotFound));
         };
 
         let parent_id = if let Some((parent_id, parent_kind)) = parent {
             if !matches!(parent_kind, ItemKind::Folder) {
+                debug!(?parent_id, "parent is not a folder");
+
                 return Ok(Err(ItemAddError::ParentNotFolder));
             }
 
@@ -294,6 +316,8 @@ pub fn add_item(
         } else {
             None
         };
+
+        debug!("generating name");
 
         let Some(generated_name) = generate_item_name(
             conn,
@@ -306,12 +330,20 @@ pub fn add_item(
             return Ok(Err(ItemAddError::RanOutOfSuffixes));
         };
 
+        debug!(?generated_name, "generated");
+
+        debug!("creating meta");
+
         let meta_id = diesel::insert_into(metas::table)
             .values(dbm::NewMeta::from((item_meta.clone(), path.clone())))
             .returning(metas::id)
             .get_result(conn)?;
 
+        debug!(?meta_id, "created");
+
         let item_id = item.as_ref().either(|file| file.id, |folder| folder.id);
+
+        debug!(is_file = ?item.is_left(), "adding item itself");
 
         match item {
             Either::Left(file) => diesel::insert_into(files::table)
@@ -341,6 +373,8 @@ pub fn add_item(
         };
 
         if let Some(parent_id) = parent_id {
+            debug!("updating parent's folder");
+
             update_parent_folder_add(conn, parent_id, item_id)?;
         }
 
@@ -352,17 +386,24 @@ pub fn add_item(
     })
 }
 
+#[tracing::instrument(level = "debug", skip(conn, username))]
 fn generate_item_name(
     conn: &mut SqliteConnection,
     username: &str,
     parent_id: Option<uuid::Uuid>,
     current_name: Either<FileName, FolderName>,
 ) -> DbRes<Option<Either<FileName, FolderName>>> {
+    debug!("generating an item name");
+
     if find_item_id(conn, username, parent_id, current_name.as_ref())?.is_none() {
+        debug!("current name is already available");
+
         Ok(Some(current_name))
     } else {
         let mut suffix = 1u64;
         loop {
+            debug!(?suffix, "attempting with a suffix");
+
             let gen_name = current_name.as_ref().map_either(
                 |file| {
                     FileName::new(
@@ -378,9 +419,15 @@ fn generate_item_name(
             );
 
             if find_item_id(conn, username, parent_id, gen_name.as_ref())?.is_none() {
+                debug!("found available");
+
                 break Ok(Some(gen_name));
             } else {
+                debug!("trying next suffix");
+
                 let Some(new_suffix) = suffix.checked_add(1) else {
+                    warn!("ran out of suffixes");
+
                     return Ok(None);
                 };
 
@@ -390,11 +437,14 @@ fn generate_item_name(
     }
 }
 
+#[tracing::instrument(level = "debug", skip(conn))]
 fn update_parent_folder_add(
     conn: &mut SqliteConnection,
     parent_id: uuid::Uuid,
     added_item_id: uuid::Uuid,
 ) -> DbRes<()> {
+    debug!("updating parent with a new item");
+
     conn.transaction::<_, DbError, _>(|conn| {
         let (mut parent_items, meta_id) = folders::table
             .filter(folders::id.eq(SqlUuid(parent_id)))
@@ -413,11 +463,14 @@ fn update_parent_folder_add(
     })
 }
 
+#[tracing::instrument(level = "debug", skip(conn))]
 fn update_parent_folder_remove(
     conn: &mut SqliteConnection,
     parent_id: uuid::Uuid,
     removed_item_id: uuid::Uuid,
 ) -> DbRes<Option<()>> {
+    debug!("updating parent with now-gone item");
+
     conn.transaction::<_, DbError, _>(|conn| {
         let (mut parent_items, meta_id) = folders::table
             .filter(folders::id.eq(SqlUuid(parent_id)))
@@ -444,7 +497,10 @@ fn update_parent_folder_remove(
     })
 }
 
+#[tracing::instrument(level = "debug", skip(conn))]
 fn update_meta_edited_field(conn: &mut SqliteConnection, id: i64) -> DbRes<()> {
+    debug!("updating meta's 'edited' field");
+
     diesel::update(metas::table.filter(metas::id.eq(id)))
         .set(metas::edited.eq(db::funcs::unixepoch("now", "subsec")))
         .execute(conn)?;
@@ -465,13 +521,18 @@ pub enum ItemAddError {
     ParentNotFolder,
 }
 
+#[tracing::instrument(skip(conn))]
 pub fn edit_file(
     conn: &mut SqliteConnection,
     username: &str,
     id: uuid::Uuid,
     field: FileEditField,
 ) -> DbRes<Result<(), ItemEditError>> {
+    info!("editing a file");
+
     if !users::ensure_user(conn, username)? {
+        info!("user didn't exist, shortcutting");
+
         return Ok(Err(ItemEditError::ItemDoesNotExist));
     }
 
@@ -525,13 +586,18 @@ pub fn edit_file(
     }
 }
 
+#[tracing::instrument(skip(conn))]
 pub fn edit_folder(
     conn: &mut SqliteConnection,
     username: &str,
     id: uuid::Uuid,
     field: FolderEditField,
 ) -> DbRes<Result<(), ItemEditError>> {
+    info!("editing a folder");
+
     if !users::ensure_user(conn, username)? {
+        info!("user didn't exist, shortcutting");
+
         return Ok(Err(ItemEditError::ItemDoesNotExist));
     }
 
@@ -551,7 +617,7 @@ pub fn edit_folder(
         })
     } else {
         conn.transaction::<_, DbError, _>(|conn| {
-            let affected = diesel::update(
+            let Some(meta_id) = diesel::update(
                 folders::table
                     .filter(folders::owner.eq(username))
                     .filter(folders::id.eq(SqlUuid(id))),
@@ -563,17 +629,21 @@ pub fn edit_folder(
                 },
                 FolderEditField::Meta(..) => unreachable!("meta edit is handled above"),
             })
-            .execute(conn)?;
-
-            if affected == 0 {
+            .returning(folders::meta_id)
+            .get_result::<i64>(conn)
+            .optional()?
+            else {
                 return Ok(Err(ItemEditError::ItemDoesNotExist));
-            }
+            };
+
+            update_meta_edited_field(conn, meta_id)?;
 
             Ok(Ok(()))
         })
     }
 }
 
+#[tracing::instrument(level = "debug", skip(conn, username, item_id, item_kind, meta_edit))]
 fn edit_meta(
     conn: &mut SqliteConnection,
     username: &str,
@@ -581,10 +651,18 @@ fn edit_meta(
     (item_id, item_kind): (uuid::Uuid, ItemKind),
     meta_edit: MetaEditField,
 ) -> DbRes<Result<(), ItemEditError>> {
+    debug!("editing meta");
+
     if let MetaEditField::Path(new_parent) = meta_edit {
+        debug!("moving an item");
+
+        debug!("normalising new path");
+
         let Some(new_path) = new_parent.normalise() else {
             return Ok(Err(ItemEditError::NewParentPathBreaksOut));
         };
+
+        debug!(?new_path, "normalised");
 
         let mut err = None;
         let db_res = conn.transaction::<_, DbError, _>(|conn| {
@@ -612,6 +690,8 @@ fn edit_meta(
                 }
             };
 
+            debug!("updating associated item");
+
             match item_kind {
                 ItemKind::Folder => diesel::update(
                     folders::table
@@ -637,7 +717,7 @@ fn edit_meta(
                 .set(metas::path.eq(SqlPath(new_path)))
                 .execute(conn)?;
 
-            // XXX i don't think move should count as editing of the file
+            // XXX i don't think move should count as editing of the item
 
             Ok(Ok(()))
         });
@@ -679,6 +759,7 @@ fn edit_meta(
     }
 }
 
+#[derive(Clone)]
 pub enum FileEditField {
     Name(String),
     Type(String),
@@ -686,11 +767,24 @@ pub enum FileEditField {
     Meta(MetaEditField),
 }
 
+impl std::fmt::Debug for FileEditField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name(s) => f.debug_tuple("Name").field(s).finish(),
+            Self::Type(s) => f.debug_tuple("Type").field(s).finish(),
+            Self::Data(_) => f.debug_tuple("Data").finish_non_exhaustive(),
+            Self::Meta(m) => f.debug_tuple("Meta").field(m).finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum FolderEditField {
     Name(String),
     Meta(MetaEditField),
 }
 
+#[derive(Clone)]
 pub enum MetaEditField {
     Path(Path),
     Icon(String),
@@ -699,6 +793,19 @@ pub enum MetaEditField {
     DesktopPosY(i64),
 }
 
+impl std::fmt::Debug for MetaEditField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path(s) => f.debug_tuple("Path").field(s).finish(),
+            Self::Icon(_) => f.debug_tuple("Icon").finish_non_exhaustive(),
+            Self::Permissions(s) => f.debug_tuple("Permissions").field(s).finish(),
+            Self::DesktopPosX(n) => f.debug_tuple("DesktopPosX").field(n).finish(),
+            Self::DesktopPosY(n) => f.debug_tuple("DesktopPosY").field(n).finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum ItemEditError {
     ItemDoesNotExist,
     NewParentDoesNotExist,
@@ -706,13 +813,24 @@ pub enum ItemEditError {
     NewParentPathBreaksOut,
 }
 
+#[tracing::instrument(skip(conn))]
 pub fn delete_item(
     conn: &mut SqliteConnection,
     username: &str,
     id: uuid::Uuid,
 ) -> DbRes<Result<(), ItemDeleteError>> {
+    info!("deleting an item");
+
+    if !users::ensure_user(conn, username)? {
+        info!("user didn't exist, shortcutting");
+
+        return Ok(Err(ItemDeleteError::ItemNotFound));
+    }
+
     conn.transaction::<_, DbError, _>(|conn| {
         let (meta_id, parent_id) = {
+            debug!("trying to delete as a file");
+
             let mut meta_and_parent_id = diesel::delete(
                 files::table
                     .filter(files::owner.eq(username))
@@ -723,6 +841,8 @@ pub fn delete_item(
             .optional()?;
 
             if meta_and_parent_id.is_none() {
+                debug!("trying to delete as a folder");
+
                 meta_and_parent_id = diesel::delete(
                     folders::table
                         .filter(folders::owner.eq(username))
@@ -742,6 +862,8 @@ pub fn delete_item(
                 None => return Ok(Err(ItemDeleteError::ItemNotFound)),
             }
         };
+
+        debug!("deleting associated meta");
 
         diesel::delete(metas::table.filter(metas::id.eq(meta_id))).execute(conn)?;
 

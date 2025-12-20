@@ -2,6 +2,7 @@ use std::{io::ErrorKind, net::SocketAddr, path::Path};
 
 use diesel::SqliteConnection;
 use tokio::net::TcpListener;
+use tracing::{info, warn};
 
 use crate::{
     config::{Config, DEFAULT_CONFIG},
@@ -30,19 +31,31 @@ async fn main() {
 
     let listener = bind_to_socket(config.server.into()).await;
 
+    info!("starting server!");
+
     axum::serve(listener, app)
         .await
         .expect("serve should never return err")
 }
 
+#[tracing::instrument]
 fn load_or_create_config(path: &Path, create: bool) -> Config {
+    info!("loading config");
+
     let config_data = match std::fs::read(path) {
-        Ok(data) => data,
+        Ok(data) => {
+            String::from_utf8(data).unwrap_or_else(|err| panic!("config file is not UTF-8: {err}"))
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => {
+            warn!("config file is not found");
+
             if create {
+                warn!("creating default");
+
                 std::fs::write(path, DEFAULT_CONFIG)
                     .unwrap_or_else(|err| panic!("failed to write the default config: {err}"));
-                return Config::default();
+
+                DEFAULT_CONFIG.to_owned()
             } else {
                 panic!("config file doesn't exist");
             }
@@ -50,13 +63,13 @@ fn load_or_create_config(path: &Path, create: bool) -> Config {
         Err(err) => panic!("failed to read the config file: {err}"),
     };
 
-    let config_raw = str::from_utf8(&config_data)
-        .unwrap_or_else(|err| panic!("config file is not UTF-8: {err}"));
-
-    toml::from_str(config_raw).unwrap_or_else(|err| panic!("config file is malformed: {err}"))
+    toml::from_str(&config_data).unwrap_or_else(|err| panic!("config file is malformed: {err}"))
 }
 
+#[tracing::instrument]
 fn establish_db_conn_and_migrate(db_path: &Path) -> SqliteConnection {
+    info!("establishing a DB connection");
+
     let mut db_conn = db::establish_connection(db_path);
 
     db::migration::run_migrations(&mut db_conn);
@@ -64,7 +77,10 @@ fn establish_db_conn_and_migrate(db_path: &Path) -> SqliteConnection {
     db_conn
 }
 
+#[tracing::instrument]
 async fn bind_to_socket(addr: SocketAddr) -> TcpListener {
+    info!("binding to a socket");
+
     TcpListener::bind(addr)
         .await
         .unwrap_or_else(|err| panic!("failed to bind to the socket: {err}"))

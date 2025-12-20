@@ -15,7 +15,6 @@ exclude = ["data/", ".env"]
 axum = { version = "0.8.7", features = ["macros"] }
 diesel = { version = "2.3.3", features = ["returning_clauses_for_sqlite_3_35", "sqlite"] }
 diesel_migrations = { version = "2.3.0", features = ["sqlite"] }
-dotenvy = "0.15.7"
 either = { version = "1.15.0", features = ["serde"] }
 gumdrop = "0.8.1"
 parking_lot = { version = "0.12.5", features = ["arc_lock"] }

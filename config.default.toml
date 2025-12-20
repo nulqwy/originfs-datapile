@@ -1,6 +1,6 @@
 [server]
-listen = "0.0.0.0"
+listen = "127.0.0.1"
 port = 8081
 
 [db]
-path = "data/originfs.db"
+path = "originfs.db"
